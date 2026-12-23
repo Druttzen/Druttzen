@@ -27,8 +27,8 @@ Also confirm `/invite @Cursor` was run in the target public channel.
 **Fix (recommended):** Switch the automation to a **Webhook** trigger and relay alerts with `scripts/relay-slack-alert-to-cursor.sh`:
 
 ```bash
-export CURSOR_AUTOMATION_WEBHOOK_URL="https://api.cursor.com/automations/webhook/..."
-export CURSOR_AUTOMATION_API_KEY="your-api-key"
+export CURSOR_AUTOMATION_WEBHOOK_URL="https://api2.cursor.sh/automations/webhook/YOUR_AUTOMATION_ID"
+export CURSOR_AUTOMATION_API_KEY="crsr_..."
 ./scripts/relay-slack-alert-to-cursor.sh "Production error: checkout timeout"
 ```
 
@@ -60,6 +60,8 @@ sequenceDiagram
   RelayScript-->>MonitoringSystem: Relay confirmation
 ```
 
+The relay posts a JSON body with a string `context` field so the automation agent receives the alert text. Save the automation first to get the webhook URL, then generate the webhook auth header.
+
 **Credential handling:** Store `CURSOR_AUTOMATION_WEBHOOK_URL` and `CURSOR_AUTOMATION_API_KEY` in your platform's secrets manager (GitHub Actions secrets, AWS Secrets Manager, Vault, etc.). Avoid exporting them in shell history, committing them to git, or logging them in CI output. Rotate the API key from [cursor.com/automations](https://cursor.com/automations) if it is ever exposed.
 
 **Timeouts:** Override relay timeouts (seconds) if needed:
@@ -90,15 +92,15 @@ Use the fail-safe wrapper for retries, circuit breaking, and dead-letter logging
 Optional fallback env vars:
 
 ```bash
-export FAILSAFE_FALLBACK_WEBHOOK_URL="https://api.cursor.com/automations/webhook/..."
-export FAILSAFE_FALLBACK_API_KEY="your-fallback-key"
+export FAILSAFE_FALLBACK_WEBHOOK_URL="https://api2.cursor.sh/automations/webhook/YOUR_AUTOMATION_ID"
+export FAILSAFE_FALLBACK_API_KEY="crsr_..."
 ```
 
 **PR automation fail-safe:** When PR Automation fails, the `Auto Fail-Safe Bot` workflow:
 
-1. Adds `fail-safe:blocked` to stop unsafe auto-merge
-2. Comments recovery steps on the PR
-3. Retries automation once after a short delay
+1. Skips if the PR is already merged
+2. Retries automation once and watches the dispatched run
+3. If still failing, adds `fail-safe:blocked` and launches a Cursor agent
 
 Remove `fail-safe:blocked` when the PR is safe to automate again.
 

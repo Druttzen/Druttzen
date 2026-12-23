@@ -17,8 +17,11 @@ permissions:
   contents: write
   pull-requests: write
 
+# One lock for the whole repo. pull_request, check_suite, and workflow_dispatch
+# previously used different concurrency keys (PR number vs branch name), so two
+# runs could merge the same PR and the loser failed with "already merged".
 concurrency:
-  group: pr-automation-${{ github.event.pull_request.number || github.event.check_suite.head_branch || inputs.pr_number }}
+  group: pr-automation-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -36,13 +39,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "number=${{ inputs.pr_number }}" >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.event_name }}" == "check_suite" ]]; then
             branch="${{ github.event.check_suite.head_branch }}"
+            if [[ -z "$branch" || "$branch" == "main" ]]; then
+              echo "No PR branch for this check suite."
+              echo "number=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             number="$(gh pr list --head "$branch" --state open --json number -q '.[0].number')"
             if [[ -z "$number" || "$number" == "null" ]]; then
               echo "No open PR found for branch $branch"
+              echo "number=" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "number=$number" >> "$GITHUB_OUTPUT"
@@ -56,6 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           pr_json="$(gh pr view "${{ steps.pr.outputs.number }}" --json headRefName,mergeable,mergeStateStatus,isCrossRepository,isDraft,title,state,labels)"
           echo "head_ref=$(echo "$pr_json" | jq -r '.headRefName')" >> "$GITHUB_OUTPUT"
           echo "mergeable=$(echo "$pr_json" | jq -r '.mergeable')" >> "$GITHUB_OUTPUT"
@@ -65,22 +76,33 @@ jobs:
           echo "title=$(echo "$pr_json" | jq -r '.title')" >> "$GITHUB_OUTPUT"
           echo "state=$(echo "$pr_json" | jq -r '.state')" >> "$GITHUB_OUTPUT"
 
-          if [[ "$(echo "$pr_json" | jq -r '.state')" != "OPEN" ]]; then
+          state="$(echo "$pr_json" | jq -r '.state')"
+          if [[ "$state" == "MERGED" ]]; then
             echo "should_automate=false" >> "$GITHUB_OUTPUT"
+            echo "already_merged=true" >> "$GITHUB_OUTPUT"
+            echo "blocked_by_failsafe=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$state" != "OPEN" ]]; then
+            echo "should_automate=false" >> "$GITHUB_OUTPUT"
+            echo "already_merged=false" >> "$GITHUB_OUTPUT"
           elif [[ "$(echo "$pr_json" | jq -r '.isCrossRepository')" == "true" ]]; then
             echo "should_automate=false" >> "$GITHUB_OUTPUT"
+            echo "already_merged=false" >> "$GITHUB_OUTPUT"
           elif echo "$pr_json" | jq -e '[.labels[].name] | index("fail-safe:blocked")' >/dev/null; then
             echo "should_automate=false" >> "$GITHUB_OUTPUT"
             echo "blocked_by_failsafe=true" >> "$GITHUB_OUTPUT"
+            echo "already_merged=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_automate=true" >> "$GITHUB_OUTPUT"
             echo "blocked_by_failsafe=false" >> "$GITHUB_OUTPUT"
+            echo "already_merged=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Skip ineligible PRs
-        if: steps.meta.outputs.should_automate != 'true'
+        if: steps.pr.outputs.number != '' && steps.meta.outputs.should_automate != 'true'
         run: |
-          if [[ "${{ steps.meta.outputs.blocked_by_failsafe }}" == "true" ]]; then
+          if [[ "${{ steps.meta.outputs.already_merged }}" == "true" ]]; then
+            echo "PR is already merged. Nothing to do."
+          elif [[ "${{ steps.meta.outputs.blocked_by_failsafe }}" == "true" ]]; then
             echo "Skipping automation: fail-safe:blocked label is present."
           else
             echo "Skipping automation (state=${{ steps.meta.outputs.state }}, cross_repo=${{ steps.meta.outputs.is_cross_repo }})."
@@ -96,7 +118,7 @@ jobs:
 
       - name: Checkout PR branch
         if: steps.meta.outputs.should_automate == 'true' && github.event_name != 'check_suite'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.meta.outputs.head_ref }}
           fetch-depth: 0
@@ -141,11 +163,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           pr="${{ steps.pr.outputs.number }}"
           for attempt in $(seq 1 30); do
-            state="$(gh pr view "$pr" --json mergeable,mergeStateStatus -q '.mergeStateStatus')"
-            mergeable="$(gh pr view "$pr" --json mergeable,mergeStateStatus -q '.mergeable')"
-            echo "Attempt $attempt: mergeStateStatus=$state mergeable=$mergeable"
+            pr_json="$(gh pr view "$pr" --json state,mergeable,mergeStateStatus)"
+            pr_state="$(echo "$pr_json" | jq -r '.state')"
+            state="$(echo "$pr_json" | jq -r '.mergeStateStatus')"
+            mergeable="$(echo "$pr_json" | jq -r '.mergeable')"
+            echo "Attempt $attempt: state=$pr_state mergeStateStatus=$state mergeable=$mergeable"
+            if [[ "$pr_state" == "MERGED" ]]; then
+              echo "PR already merged."
+              exit 0
+            fi
             if [[ "$mergeable" == "MERGEABLE" && "$state" != "DIRTY" && "$state" != "BEHIND" && "$state" != "DRAFT" ]]; then
               exit 0
             fi
@@ -159,15 +188,35 @@ jobs:
           exit 1
 
       - name: Auto-merge PR
+        id: merge
         if: steps.meta.outputs.should_automate == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh pr merge "${{ steps.pr.outputs.number }}" \
+          set -euo pipefail
+          pr="${{ steps.pr.outputs.number }}"
+          state="$(gh pr view "$pr" --json state -q '.state')"
+          if [[ "$state" == "MERGED" ]]; then
+            echo "PR already merged."
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh pr merge "$pr" \
             --merge \
             --delete-branch \
-            --subject "Merge pull request #${{ steps.pr.outputs.number }} from ${{ steps.meta.outputs.head_ref }}" \
-            --body "Automated merge by PR Automation workflow."
+            --subject "Merge pull request #${pr} from ${{ steps.meta.outputs.head_ref }}" \
+            --body "Automated merge by PR Automation workflow."; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          state="$(gh pr view "$pr" --json state -q '.state')"
+          if [[ "$state" == "MERGED" ]]; then
+            echo "PR was merged by a concurrent automation run."
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Merge failed and PR is still $state."
+          exit 1
 
       - name: Comment on successful automation
         if: success() && steps.meta.outputs.should_automate == 'true'

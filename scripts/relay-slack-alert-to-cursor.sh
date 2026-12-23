@@ -4,8 +4,8 @@
 # Slack "New message" trigger for bot-authored posts.
 #
 # Usage:
-#   export CURSOR_AUTOMATION_WEBHOOK_URL="https://api.cursor.com/automations/webhook/..."
-#   export CURSOR_AUTOMATION_API_KEY="your-api-key"
+#   export CURSOR_AUTOMATION_WEBHOOK_URL="https://api2.cursor.sh/automations/webhook/YOUR_AUTOMATION_ID"
+#   export CURSOR_AUTOMATION_API_KEY="crsr_..."
 #   ./scripts/relay-slack-alert-to-cursor.sh "Alert text from monitoring system"
 #
 # Structured alert (JSON file or stdin with --json):
@@ -21,7 +21,8 @@
 #   CURSOR_AUTOMATION_CONNECT_TIMEOUT=5
 #   CURSOR_AUTOMATION_MAX_TIME=15
 #
-# Get the webhook URL and API key from cursor.com/automations after saving a Webhook trigger.
+# Save the automation at cursor.com/automations to get the webhook URL, then
+# Generate auth header for the webhook API key.
 
 set -euo pipefail
 
@@ -99,14 +100,17 @@ else
   exit 1
 fi
 
-payload="$(jq -n --arg prompt "$prompt" '{prompt: $prompt}')"
+# Current webhook docs: a string `context` field is passed to the agent with
+# the automation prompt. Keep `prompt` as well for older automations.
+payload="$(jq -n --arg prompt "$prompt" '{context: $prompt, prompt: $prompt}')"
 
+response_file="$(mktemp)"
 http_status="$(
   curl -sS \
     --connect-timeout "${CURSOR_AUTOMATION_CONNECT_TIMEOUT:-5}" \
     --max-time "${CURSOR_AUTOMATION_MAX_TIME:-15}" \
     -w '%{http_code}' \
-    -o /dev/null \
+    -o "$response_file" \
     -X POST "$CURSOR_AUTOMATION_WEBHOOK_URL" \
     -H "Authorization: Bearer $CURSOR_AUTOMATION_API_KEY" \
     -H "Content-Type: application/json" \
@@ -116,12 +120,28 @@ curl_exit_code=$?
 
 if [[ $curl_exit_code -ne 0 ]]; then
   echo "Error: Failed to relay alert to Cursor automation webhook (curl exit code: $curl_exit_code)." >&2
+  rm -f "$response_file"
   exit 1
 fi
 
 if [[ "$http_status" -lt 200 || "$http_status" -ge 300 ]]; then
   echo "Error: Cursor automation webhook returned non-success HTTP status: $http_status." >&2
+  cat "$response_file" >&2 || true
+  rm -f "$response_file"
   exit 1
 fi
 
-echo "Relayed alert to Cursor automation webhook (HTTP $http_status)."
+if jq -e 'type == "object" and .success == false' "$response_file" >/dev/null 2>&1; then
+  echo "Error: Cursor automation webhook reported success=false." >&2
+  cat "$response_file" >&2 || true
+  rm -f "$response_file"
+  exit 1
+fi
+
+run_id="$(jq -r '.backgroundComposerId // .runUuid // empty' "$response_file" 2>/dev/null || true)"
+rm -f "$response_file"
+if [[ -n "$run_id" ]]; then
+  echo "Relayed alert to Cursor automation webhook (HTTP $http_status, run $run_id)."
+else
+  echo "Relayed alert to Cursor automation webhook (HTTP $http_status)."
+fi
