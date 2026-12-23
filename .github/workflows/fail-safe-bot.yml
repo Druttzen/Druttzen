@@ -28,18 +28,48 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.pr_number }}" ]]; then
             echo "number=${{ inputs.pr_number }}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           run_id="${{ github.event.workflow_run.id }}"
+          if [[ -z "$run_id" ]]; then
+            echo "No workflow_run id and no pr_number input."
+            echo "number=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           run_json="$(gh api "repos/${{ github.repository }}/actions/runs/${run_id}")"
           head_branch="$(echo "$run_json" | jq -r '.head_branch')"
-          number="$(gh pr list --head "$head_branch" --state open --json number -q '.[0].number')"
+          event="$(echo "$run_json" | jq -r '.event')"
+
+          # workflow_dispatch retries run on the default branch, so the failed
+          # run's head_branch is often main. Use the single open PR in that case.
+          if [[ "$head_branch" == "main" || "$event" == "workflow_dispatch" ]]; then
+            open_json="$(gh pr list --state open --json number)"
+            open_count="$(echo "$open_json" | jq 'length')"
+            if [[ "$open_count" == "1" ]]; then
+              number="$(echo "$open_json" | jq -r '.[0].number')"
+            else
+              echo "Failed dispatch run on $head_branch and $open_count open PRs; cannot pick one."
+              echo "number=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            number="$(gh pr list --head "$head_branch" --state open --json number -q '.[0].number')"
+          fi
 
           if [[ -z "$number" || "$number" == "null" ]]; then
             echo "No open PR found for failed workflow on branch $head_branch"
+            echo "number=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          state="$(gh pr view "$number" --json state -q '.state')"
+          if [[ "$state" != "OPEN" ]]; then
+            echo "PR #$number is $state; skipping fail-safe."
+            echo "number=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "number=$number" >> "$GITHUB_OUTPUT"
@@ -50,8 +80,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           pr="${{ steps.pr.outputs.number }}"
-          pr_json="$(gh pr view "$pr" --json title,url,headRefName,labels,body)"
+          pr_json="$(gh pr view "$pr" --json title,url,headRefName,labels,body,state)"
           echo "title=$(echo "$pr_json" | jq -r '.title')" >> "$GITHUB_OUTPUT"
           echo "url=$(echo "$pr_json" | jq -r '.url')" >> "$GITHUB_OUTPUT"
           echo "head_ref=$(echo "$pr_json" | jq -r '.headRefName')" >> "$GITHUB_OUTPUT"
@@ -74,7 +105,6 @@ jobs:
           run_id="${{ steps.context.outputs.run_id }}"
           mkdir -p /tmp/failsafe
           gh run view "$run_id" --log-failed > /tmp/failsafe/failed.log 2>/dev/null || true
-          # Keep prompt size bounded for the agent API.
           if [[ -s /tmp/failsafe/failed.log ]]; then
             tail -c 12000 /tmp/failsafe/failed.log > /tmp/failsafe/failed.snip.log
             echo "has_logs=true" >> "$GITHUB_OUTPUT"
@@ -89,16 +119,42 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           pr="${{ steps.pr.outputs.number }}"
-          head_ref="${{ steps.context.outputs.head_ref }}"
 
+          state="$(gh pr view "$pr" --json state -q '.state')"
+          if [[ "$state" == "MERGED" ]]; then
+            echo "PR already merged before retry."
+            echo "recovered=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          started_epoch="$(date -u +%s)"
           gh workflow run pr-automation.yml -f "pr_number=${pr}"
 
-          for attempt in $(seq 1 18); do
+          for attempt in $(seq 1 24); do
             sleep 10
-            conclusion="$(gh run list --workflow=pr-automation.yml --branch="$head_ref" --limit 1 --json conclusion -q '.[0].conclusion')"
-            status="$(gh run list --workflow=pr-automation.yml --branch="$head_ref" --limit 1 --json status -q '.[0].status')"
-            echo "Retry watch $attempt: status=$status conclusion=$conclusion"
+            state="$(gh pr view "$pr" --json state -q '.state')"
+            if [[ "$state" == "MERGED" ]]; then
+              echo "Retry recovered: PR merged."
+              echo "recovered=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # workflow_dispatch runs land on the default branch, not the PR head.
+            runs_json="$(gh run list --workflow=pr-automation.yml --event=workflow_dispatch --limit 10 --json databaseId,status,conclusion,createdAt)"
+            latest="$(echo "$runs_json" | jq -c --argjson started "$started_epoch" '
+              map(select((.createdAt | fromdateiso8601) >= ($started - 30)))
+              | sort_by(.createdAt)
+              | last // empty
+            ')"
+            if [[ -z "$latest" ]]; then
+              echo "Retry watch $attempt: waiting for dispatched run to appear"
+              continue
+            fi
+            status="$(echo "$latest" | jq -r '.status')"
+            conclusion="$(echo "$latest" | jq -r '.conclusion')"
+            echo "Retry watch $attempt: status=$status conclusion=$conclusion run=$(echo "$latest" | jq -r '.databaseId')"
             if [[ "$status" == "completed" && "$conclusion" == "success" ]]; then
               echo "recovered=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -129,7 +185,7 @@ jobs:
 
       - name: Checkout scripts
         if: steps.pr.outputs.number != '' && steps.retry.outputs.recovered != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           sparse-checkout: |
@@ -190,17 +246,15 @@ jobs:
           - Prefer fixing automation/workflow/script root causes first.
           EOF
 
-          response="$(./scripts/launch-cursor-agent.sh \
+          ./scripts/launch-cursor-agent.sh \
             --pr-url "${{ steps.context.outputs.url }}" \
             --branch "${{ steps.context.outputs.head_ref }}" \
             --name "Fail-safe root cause #${{ steps.pr.outputs.number }}" \
-            --prompt-file /tmp/failsafe/agent-prompt.txt)"
+            --prompt-file /tmp/failsafe/agent-prompt.txt \
+            > /tmp/failsafe/agent-response.json
 
-          echo "$response"
-          agent_url="$(echo "$response" | jq -r 'objects | .agent.url // empty' | tail -1)"
-          if [[ -z "$agent_url" ]]; then
-            agent_url="$(echo "$response" | sed -n 's/^Launched Cursor agent: //p' | tail -1)"
-          fi
+          cat /tmp/failsafe/agent-response.json
+          agent_url="$(jq -r '.agent.url // empty' /tmp/failsafe/agent-response.json)"
           echo "launched=true" >> "$GITHUB_OUTPUT"
           echo "agent_url=${agent_url}" >> "$GITHUB_OUTPUT"
 

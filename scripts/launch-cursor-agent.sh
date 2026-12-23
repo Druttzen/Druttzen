@@ -11,6 +11,8 @@
 # Optional env:
 #   CURSOR_AGENT_MODEL   — model id (default: omit for account default)
 #   GITHUB_REPOSITORY_URL — defaults to https://github.com/$GITHUB_REPOSITORY
+#
+# Prints the create-agent JSON response to stdout. Status text goes to stderr.
 
 set -euo pipefail
 
@@ -112,6 +114,6 @@ fi
 
 agent_url="$(jq -r '.agent.url // empty' "$response_file")"
 agent_id="$(jq -r '.agent.id // empty' "$response_file")"
-echo "Launched Cursor agent: ${agent_url:-$agent_id}"
-jq . "$response_file"
+echo "Launched Cursor agent: ${agent_url:-$agent_id}" >&2
+cat "$response_file"
 rm -f "$response_file"
